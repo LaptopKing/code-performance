@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -473,8 +474,18 @@ def main():
     ap.add_argument("--files", nargs="+", help="only scan these files (the traced flow of the target)")
     a = ap.parse_args()
     scope = Path(a.scope).resolve()
+    if not scope.exists():
+        print(f"error: scope path not found: {a.scope}", file=sys.stderr)
+        raise SystemExit(1)
     root = repo_root(scope)
-    paths = [Path(f).resolve() for f in a.files] if a.files else [scope]
+    if a.files:
+        paths = [Path(f).resolve() for f in a.files]
+        missing = [f for f, p in zip(a.files, paths) if not p.exists()]
+        if missing:
+            print(f"error: file path(s) not found: {', '.join(missing)}", file=sys.stderr)
+            raise SystemExit(1)
+    else:
+        paths = [scope]
     hits, note = run_smells(root, paths)
     leads = build_leads(hits, root)
     rules = Counter(g["rule"] for g in leads)

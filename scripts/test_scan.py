@@ -215,6 +215,17 @@ class LeadTest(unittest.TestCase):
             self.assertIn(r["specialist"], scan.SPECIALISTS, rid)
             self.assertTrue(r["route"] and r["check"], rid)
 
+    def test_invalid_scope_exits_nonzero(self):
+        import subprocess
+        import sys
+        res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "scan.py"), "/nonexistent/path/xyz"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("scope path not found", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
