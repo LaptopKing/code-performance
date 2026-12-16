@@ -15,7 +15,9 @@ Usage: scan.py <scope> [--target TEXT --files F ...]
 Prints the path of the written facts.json.
 """
 import argparse
+import ast
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -269,10 +271,275 @@ def rule_yaml():
     return "\n---\n".join(docs)
 
 
+_FALLBACK_SKIP_DIRS = {
+    "node_modules", "dist", "build", "vendor", ".venv", "venv", "coverage",
+    "tests", "test", "__tests__", "spec", "target", "benches", ".git", "__pycache__",
+    ".next", ".nuxt", ".svelte-kit", ".cache",
+}
+_FALLBACK_SKIP_FILES = (
+    "*.min.js", "*.test.*", "*.spec.*", "test_*.py", "*_test.py",
+    "*_test.go", "*Test.java", "*Tests.java", "*_spec.rb", "*Test.php",
+)
+_FALLBACK_PY_ATTR_CALLS = (
+    ("spawn-in-loop", re.compile(r"^(subprocess\.\w+|os\.(?:system|popen))$")),
+    ("regex-in-loop", re.compile(r"^re\.compile$")),
+    ("http-in-loop", re.compile(r"^(?:requests|httpx|session|client)\.(?:get|post|put|request)$")),
+    ("query-in-loop", re.compile(r"^\w+\.(?:execute|executemany|fetchone)$")),
+    ("lookup-in-loop", re.compile(r"^\w+\.index$")),
+    ("sort-in-loop", re.compile(r"^\w+\.sort$")),
+)
+_FALLBACK_PY_NAME_CALLS = (
+    ("http-in-loop", re.compile(r"^urlopen$")),
+    ("sort-in-loop", re.compile(r"^sorted$")),
+)
+_FALLBACK_TEXT_RULES = {
+    "js": [
+        ("await-in-loop", True, re.compile(r"\bawait\b")),
+        ("http-in-loop", True, re.compile(r"\b(?:fetch|axios(?:\.\w+)?|got(?:\.\w+)?|ky(?:\.\w+)?|\$fetch)\s*\(")),
+        ("query-in-loop", True, re.compile(r"\.\s*(?:query|execute|findOne|findUnique|findFirst|findById|findMany|findAll|aggregate|countDocuments)\s*\(")),
+        ("lookup-in-loop", True, re.compile(r"\.\s*(?:includes|indexOf|lastIndexOf|find|findIndex|some|filter)\s*\(")),
+        ("sort-in-loop", True, re.compile(r"\.\s*(?:sort|toSorted)\s*\(")),
+        ("regex-in-loop", True, re.compile(r"\bnew\s+RegExp\s*\(")),
+        ("copy-in-loop", True, re.compile(r"\.\.\.\w+")),
+        ("deep-copy", False, re.compile(r"JSON\.parse\s*\(\s*JSON\.stringify\s*\(")),
+        ("sync-io", False, re.compile(r"\b(?:readFileSync|writeFileSync|appendFileSync|existsSync|statSync|readdirSync|copyFileSync|execSync|execFileSync|spawnSync)\s*\(")),
+        ("spawn-in-loop", True, re.compile(r"\b(?:spawn|exec|execFile|execa|execaCommand|fork|spawnSync|execSync)\s*\(")),
+        ("deep-watch", False, re.compile(r"\bdeep\s*:\s*true\b")),
+    ],
+    "go": [
+        ("spawn-in-loop", True, re.compile(r"\bexec\.(?:Command|CommandContext)\s*\(")),
+        ("http-in-loop", True, re.compile(r"\b(?:http\.(?:Get|Post|Head|PostForm)|\w*[Cc]lient\.(?:Do|Get|Post|Head))\s*\(")),
+        ("query-in-loop", True, re.compile(r"\.\s*(?:Query|QueryRow|Exec|QueryContext|QueryRowContext|ExecContext)\s*\(")),
+        ("lookup-in-loop", True, re.compile(r"\bslices\.(?:Contains|Index|IndexFunc|ContainsFunc)\s*\(")),
+        ("sort-in-loop", True, re.compile(r"\b(?:sort\.(?:Slice|SliceStable|Strings|Ints|Float64s|Sort|Stable)|slices\.(?:Sort|SortFunc|SortStableFunc))\s*\(")),
+        ("regex-in-loop", True, re.compile(r"\bregexp\.(?:MustCompile|Compile)\s*\(")),
+        ("defer-in-loop", True, re.compile(r"\bdefer\b")),
+    ],
+    "rust": [
+        ("await-in-loop", True, re.compile(r"\.await\b")),
+        ("spawn-in-loop", True, re.compile(r"\b(?:std::process::)?Command::new\s*\(")),
+        ("http-in-loop", True, re.compile(r"\b(?:reqwest::(?:blocking::)?get|\w*[Cc]lient\.(?:get|post|put|execute))\s*\(")),
+        ("query-in-loop", True, re.compile(r"\.\s*(?:execute|fetch_one|fetch_all|fetch_optional|query_row)\s*\(")),
+        ("lookup-in-loop", True, re.compile(r"\.\s*(?:contains|position)\s*\(")),
+        ("sort-in-loop", True, re.compile(r"\.\s*(?:sort|sort_by|sort_by_key|sort_unstable|sort_unstable_by)\s*\(")),
+        ("regex-in-loop", True, re.compile(r"\b(?:regex::)?Regex::new\s*\(")),
+        ("clone-in-loop", True, re.compile(r"\.\s*(?:clone|to_vec|to_owned|to_string)\s*\(")),
+    ],
+    "java": [
+        ("spawn-in-loop", True, re.compile(r"\b(?:new\s+ProcessBuilder|Runtime\.getRuntime\(\)\.exec)\s*\(")),
+        ("query-in-loop", True, re.compile(r"\.\s*(?:executeQuery|executeUpdate|createQuery|findById|getSingleResult|getResultList)\s*\(")),
+        ("lookup-in-loop", True, re.compile(r"\.\s*(?:contains|indexOf|lastIndexOf)\s*\(")),
+        ("sort-in-loop", True, re.compile(r"\.\s*sort\s*\(")),
+        ("regex-in-loop", True, re.compile(r"\bPattern\.compile\s*\(")),
+    ],
+    "ruby": [
+        ("spawn-in-loop", True, re.compile(r"\b(?:system|spawn|exec|capture2|capture2e|capture3|popen|popen3)\b")),
+        ("query-in-loop", True, re.compile(r"\.\s*(?:find_by\w*|where|pluck|exists\?|find_or_create_by|find_each)\b")),
+        ("lookup-in-loop", True, re.compile(r"\.\s*(?:include\?|index|find_index|detect)\b")),
+        ("sort-in-loop", True, re.compile(r"\.\s*(?:sort|sort_by|sort!|sort_by!)\b")),
+        ("deep-copy", False, re.compile(r"Marshal\.load\s*\(\s*Marshal\.dump\s*\(")),
+    ],
+    "php": [
+        ("spawn-in-loop", True, re.compile(r"\b(?:exec|shell_exec|system|passthru|proc_open|popen)\s*\(")),
+        ("query-in-loop", True, re.compile(r"(?:\b(?:mysqli_query|pg_query|pg_execute)|->\s*(?:query|execute|prepare|findBy|findOneBy|find|findOrFail|where|first))\s*\(")),
+        ("lookup-in-loop", True, re.compile(r"\b(?:in_array|array_search)\s*\(")),
+        ("copy-in-loop", True, re.compile(r"\barray_merge\s*\(")),
+    ],
+    "bash": [
+        ("spawn-in-loop", True, re.compile(rf"(?:^\s*|[;&|]\s*)\b(?:{SHELL_TOOLS})\b")),
+        ("http-in-loop", True, re.compile(r"(?:^\s*|[;&|]\s*)\b(?:curl|wget|http)\b")),
+    ],
+}
+_EXT_LANG = {
+    ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js", ".ts": "js", ".tsx": "js", ".vue": "vue",
+    ".go": "go", ".rs": "rust", ".java": "java", ".rb": "ruby", ".php": "php", ".sh": "bash", ".bash": "bash",
+}
+_CB_LOOP_RE = re.compile(r"\.\s*(?:forEach|map|flatMap|reduce|filter|some|every|for_each|filter_map|flat_map|fold|any|all|each|each_with_index|each_with_object|select|reject|times|upto|inject|find_each)\s*\(")
+_BRACE_LOOP_RE = re.compile(r"^\s*(?:for|while|do|loop)\b")
+_RB_LOOP_RE = re.compile(r"^\s*(?:for|while|until)\b|\.\s*(?:each|each_with_index|each_with_object|map|flat_map|select|reject|times|upto|inject|reduce|find_each)\b.*\bdo\b")
+_SH_LOOP_RE = re.compile(r"^\s*(?:for|while)\b")
+
+
+def _iter_fallback_files(paths):
+    for base in paths:
+        p = Path(base)
+        if p.is_file():
+            if not any(fnmatch.fnmatch(p.name, g) for g in _FALLBACK_SKIP_FILES):
+                yield p
+            continue
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = [d for d in dirnames if d not in _FALLBACK_SKIP_DIRS]
+            for fn in filenames:
+                if any(fnmatch.fnmatch(fn, g) for g in _FALLBACK_SKIP_FILES):
+                    continue
+                yield Path(dirpath) / fn
+
+
+def _py_call_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _py_call_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
+
+
+def _scan_python_ast(text, rel):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    lines = text.splitlines()
+    hits = []
+
+    def emit(rule_id, lineno):
+        code = lines[lineno - 1].strip()[:160] if 1 <= lineno <= len(lines) else ""
+        hits.append({"rule": rule_id, "file": rel, "line": lineno, "code": code})
+
+    def walk(node, in_loop):
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            walk(node.iter, in_loop)
+            for child in (*node.body, *node.orelse):
+                walk(child, True)
+            return
+        if isinstance(node, ast.While):
+            walk(node.test, in_loop)
+            for child in (*node.body, *node.orelse):
+                walk(child, True)
+            return
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
+            for gen in node.generators:
+                walk(gen.iter, in_loop)
+                for if_node in gen.ifs:
+                    walk(if_node, True)
+            walk(node.elt, True)
+            return
+        if isinstance(node, ast.DictComp):
+            for gen in node.generators:
+                walk(gen.iter, in_loop)
+                for if_node in gen.ifs:
+                    walk(if_node, True)
+            walk(node.key, True)
+            walk(node.value, True)
+            return
+        if isinstance(node, ast.Await) and in_loop:
+            emit("await-in-loop", node.lineno)
+        elif isinstance(node, ast.Call):
+            cname = _py_call_name(node.func)
+            if cname in ("copy.deepcopy", "deepcopy"):
+                emit("deep-copy", node.lineno)
+            if in_loop:
+                for rid, pat in _FALLBACK_PY_ATTR_CALLS:
+                    if pat.match(cname):
+                        emit(rid, node.lineno)
+                for rid, pat in _FALLBACK_PY_NAME_CALLS:
+                    if pat.match(cname):
+                        emit(rid, node.lineno)
+        for child in ast.iter_child_nodes(node):
+            walk(child, in_loop)
+
+    walk(tree, False)
+    return hits
+
+
+def _scan_text_lines(lines, lang, rel, line_offset=0):
+    rules = _FALLBACK_TEXT_RULES.get(lang, [])
+    if not rules:
+        return []
+    hits = []
+    loop_depths = []
+    depth = 0
+    for idx, line in enumerate(lines, 1):
+        lineno = idx + line_offset
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+            continue
+        is_loop_header = False
+        if lang in ("js", "go", "rust", "java", "php"):
+            if _BRACE_LOOP_RE.match(line) or _CB_LOOP_RE.search(line):
+                is_loop_header = True
+                if "{" in line or "(" in line:
+                    loop_depths.append(depth)
+        elif lang == "ruby":
+            if _RB_LOOP_RE.match(line) or _CB_LOOP_RE.search(line):
+                is_loop_header = True
+                loop_depths.append(depth)
+        elif lang == "bash":
+            if _SH_LOOP_RE.match(line):
+                is_loop_header = True
+                loop_depths.append(depth)
+
+        in_loop = bool(loop_depths) and not is_loop_header
+        if is_loop_header and "{" in line and "}" in line:
+            in_loop = True  # single-line loop/callback like `for (...) { await x }` or `xs.forEach(x => { ... })`
+
+        for rid, needs_loop, pat in rules:
+            if (not needs_loop or in_loop) and pat.search(line):
+                hits.append({"rule": rid, "file": rel, "line": lineno, "code": stripped[:160]})
+
+        if lang in ("js", "go", "rust", "java", "php"):
+            depth += line.count("{") - line.count("}")
+            while loop_depths and depth <= loop_depths[-1]:
+                loop_depths.pop()
+        elif lang == "ruby":
+            if re.search(r"\b(?:do|def|if|unless|case|begin|for|while|until)\b", line):
+                depth += 1
+            if re.search(r"\bend\b", line):
+                depth = max(0, depth - 1)
+                while loop_depths and depth <= loop_depths[-1]:
+                    loop_depths.pop()
+        elif lang == "bash":
+            if re.search(r"\bdo\b", line):
+                depth += 1
+            if re.search(r"\bdone\b", line):
+                depth = max(0, depth - 1)
+                while loop_depths and depth <= loop_depths[-1]:
+                    loop_depths.pop()
+    return hits
+
+
+def _fallback_smells(root, paths):
+    hits, seen = [], set()
+    for fpath in _iter_fallback_files(paths):
+        ext = fpath.suffix.lower()
+        if ext != ".py" and ext not in _EXT_LANG:
+            continue
+        try:
+            text = fpath.read_text(errors="replace")
+        except OSError:
+            continue
+        rel = os.path.relpath(fpath, root)
+        if ext == ".py":
+            raw_hits = _scan_python_ast(text, rel)
+        elif ext == ".vue":
+            raw_hits = []
+            lines = text.splitlines()
+            in_script = False
+            script_lines, start_idx = [], 0
+            for i, ln in enumerate(lines):
+                if not in_script and re.search(r"<script\b", ln, re.IGNORECASE):
+                    in_script = True
+                    start_idx = i + 1
+                    script_lines = []
+                elif in_script and re.search(r"</script>", ln, re.IGNORECASE):
+                    raw_hits.extend(_scan_text_lines(script_lines, "js", rel, start_idx))
+                    in_script = False
+                elif in_script:
+                    script_lines.append(ln)
+        else:
+            raw_hits = _scan_text_lines(text.splitlines(), _EXT_LANG[ext], rel)
+        for h in raw_hits:
+            key = (h["rule"], h["file"], h["line"])
+            if key not in seen:
+                seen.add(key)
+                hits.append(h)
+    return hits, "ast-grep (sg) missing: used stdlib fallback scanner (install ast-grep for full AST precision)"
+
+
 def run_smells(root, paths):
     """Run every rule in one ast-grep pass over paths. Returns (hits, note)."""
     if not shutil.which("sg"):
-        return [], "ast-grep (sg) missing: no leads, search by hand (brew install ast-grep)"
+        return _fallback_smells(root, paths)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "sgconfig.yml"
         cfg.write_text('ruleDirs: []\nlanguageGlobs:\n  html: ["*.vue"]\n')  # parse <script> in .vue files

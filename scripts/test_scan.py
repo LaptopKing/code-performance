@@ -227,5 +227,41 @@ class LeadTest(unittest.TestCase):
         self.assertIn("scope path not found", res.stderr)
 
 
+class FallbackSmellTest(unittest.TestCase):
+    def test_stdlib_fallback_detects_smells_without_sg(self):
+        from unittest.mock import patch
+        root = Path(tempfile.mkdtemp(prefix="perf-fallback-"))
+        files = {
+            "slow.ts": SLOW_TS, "slow.py": SLOW_PY, "c.vue": SLOW_VUE,
+            "slow.go": SLOW_GO, "slow.rs": SLOW_RS, "slow.sh": SLOW_SH,
+        }
+        for name, body in files.items():
+            (root / name).write_text(body)
+        (root / "slow.test.ts").write_text(SLOW_TS)
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "dep.js").write_text("for (;;) { await x() }")
+
+        with patch("scan.shutil.which", return_value=None):
+            hits, note = scan.run_smells(root, [root])
+
+        self.assertIn("stdlib fallback", note)
+        found = {(h["rule"], h["file"], h["line"]) for h in hits}
+        want = {
+            ("await-in-loop", "slow.ts", 4), ("http-in-loop", "slow.ts", 4),
+            ("lookup-in-loop", "slow.ts", 5), ("await-in-loop", "slow.ts", 7),
+            ("query-in-loop", "slow.ts", 7), ("deep-copy", "slow.ts", 8),
+            ("deep-watch", "slow.ts", 11),
+            ("spawn-in-loop", "slow.py", 5), ("regex-in-loop", "slow.py", 6),
+            ("deep-copy", "slow.py", 9), ("await-in-loop", "c.vue", 4),
+            ("spawn-in-loop", "slow.go", 4), ("defer-in-loop", "slow.go", 8),
+            ("spawn-in-loop", "slow.rs", 3), ("clone-in-loop", "slow.rs", 6),
+            ("spawn-in-loop", "slow.sh", 3), ("http-in-loop", "slow.sh", 4),
+        }
+        self.assertEqual(want - found, set())
+        self.assertNotIn(("sort-in-loop", "slow.py", 7), found)
+        self.assertFalse(any("node_modules" in f[1] for f in found))
+        self.assertFalse(any(f[1] == "slow.test.ts" for f in found))
+
+
 if __name__ == "__main__":
     unittest.main()
