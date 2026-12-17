@@ -226,6 +226,21 @@ class LeadTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("scope path not found", res.stderr)
 
+    def test_render_missing_and_corrupt_facts_exits_cleanly(self):
+        import subprocess
+        import sys
+        render_py = str(Path(__file__).resolve().parent / "render.py")
+        missing = subprocess.run([sys.executable, render_py, "/nonexistent/facts.json"], capture_output=True, text=True)
+        self.assertEqual(missing.returncode, 1)
+        self.assertNotIn("Traceback", missing.stdout + missing.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{not-json")
+            corrupt = subprocess.run([sys.executable, render_py, str(bad)], capture_output=True, text=True)
+            self.assertEqual(corrupt.returncode, 1)
+            self.assertNotIn("Traceback", corrupt.stdout + corrupt.stderr)
+
 
 class FallbackSmellTest(unittest.TestCase):
     def test_stdlib_fallback_detects_smells_without_sg(self):

@@ -8,6 +8,7 @@ Reads notes*.json (judgement), scout.json + verified/*.json (deep mode) and appl
 Prints a fenced ```text block that is exactly as tall as the window allows.
 """
 import argparse
+import sys
 import json
 import os
 import subprocess
@@ -115,8 +116,19 @@ class Page:
 
 def load(facts_path):
     """facts + the merged review + every proposal (filled from its lead, with applied results)."""
-    d = Path(facts_path).parent
-    facts = json.loads(Path(facts_path).read_text())
+    p = Path(facts_path)
+    if not p.is_file():
+        print(f"error: facts file not found: {facts_path}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        facts = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"error: failed to read facts file {facts_path}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not isinstance(facts, dict):
+        print(f"error: invalid facts file {facts_path}: expected JSON object", file=sys.stderr)
+        raise SystemExit(1)
+    d = p.parent
     bad = []
 
     def read(p):
