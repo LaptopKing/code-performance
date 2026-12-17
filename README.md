@@ -7,6 +7,14 @@ lighter without changing what it does**, and shows them as a one-screen terminal
 Supports the same languages as code-audit: JavaScript, TypeScript, JSX/TSX, Vue `<script>`, Python,
 Go, Rust, Java, Ruby, PHP and shell.
 
+## Try it in 2 seconds (no `ast-grep` or `scc` required)
+
+```bash
+python3 scripts/scan.py --demo           # zero-config sample scan + dashboard
+python3 scripts/scan.py . --render       # scan any repo and render the leads dashboard
+python3 scripts/scan.py . --json         # print facts JSON to stdout
+```
+
 ## Install
 
 Needs `git`, Python 3.8+ and [ast-grep](https://ast-grep.github.io) (`sg`). Cloning into the skills

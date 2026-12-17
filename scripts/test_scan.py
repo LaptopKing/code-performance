@@ -277,6 +277,79 @@ class FallbackSmellTest(unittest.TestCase):
         self.assertFalse(any("node_modules" in f[1] for f in found))
         self.assertFalse(any(f[1] == "slow.test.ts" for f in found))
 
+    def test_inventory_fallback_without_scc(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(prefix="perf-inv-") as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def f():\n    return 1\n")
+            (root / "index.ts").write_text("export const x = 1;\n")
+            with patch("scan.run_scc", return_value=None):
+                inv = scan.inventory([root], root)
+            self.assertEqual(inv["files"], 2)
+            self.assertEqual(inv["code_lines"], 3)
+            langs = {entry["lang"] for entry in inv["languages"]}
+            self.assertEqual(langs, {"Python", "TypeScript"})
+
+    def test_demo_mode_renders_overview_and_leads(self):
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("scan.py")), "--demo"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PERFORMANCE · demo-app", proc.stdout)
+        self.assertIn("2 files", proc.stdout)
+        self.assertIn("SUSPICIOUS SPOTS", proc.stdout)
+        self.assertIn("await in loop", proc.stdout)
+        self.assertIn("spawn in loop", proc.stdout)
+
+    def test_render_and_json_cli_modes(self):
+        import json
+        import sys
+
+        with tempfile.TemporaryDirectory(prefix="perf-cli-") as tmp:
+            root = Path(tmp)
+            (root / "worker.py").write_text(
+                "import subprocess\ndef run(xs):\n    for x in xs:\n        subprocess.run(['echo', x])\n"
+            )
+            scan_py = Path(__file__).with_name("scan.py")
+            r_proc = subprocess.run(
+                [sys.executable, str(scan_py), str(root), "--render"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_proc.returncode, 0, r_proc.stderr)
+            self.assertIn("SUSPICIOUS SPOTS", r_proc.stdout)
+            self.assertIn("spawn in loop", r_proc.stdout)
+
+            j_proc = subprocess.run(
+                [sys.executable, str(scan_py), str(root), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(j_proc.returncode, 0, j_proc.stderr)
+            data = json.loads(j_proc.stdout)
+            self.assertGreaterEqual(data["inventory"]["files"], 1)
+            self.assertTrue(any(g["rule"] == "spawn-in-loop" for g in data["leads"]))
+
+    def test_missing_scope_without_demo_exits_cleanly(self):
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("scan.py"))],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("Traceback (most recent call last)", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

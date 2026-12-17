@@ -693,10 +693,42 @@ def run_scc(paths):
         return None
 
 
+_LANG_NAMES = {
+    ".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".vue": "Vue", ".go": "Go", ".rs": "Rust",
+    ".java": "Java", ".rb": "Ruby", ".php": "PHP", ".sh": "Shell", ".bash": "Shell",
+}
+
+
 def inventory(paths, root):
     langs = run_scc(paths)
     if langs is None:
-        return {"languages": [], "files": 0, "code_lines": 0, "hot_files": [], "note": "scc missing: no inventory"}
+        files = []
+        by_lang = Counter()
+        for fpath in _iter_fallback_files(paths):
+            lang = _LANG_NAMES.get(fpath.suffix.lower())
+            if not lang:
+                continue
+            try:
+                raw_lines = fpath.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            code_lines = sum(1 for ln in raw_lines if ln.strip())
+            by_lang[lang] += code_lines
+            files.append({
+                "file": os.path.relpath(fpath.resolve(), root),
+                "lang": lang,
+                "lines": len(raw_lines),
+                "code": code_lines,
+                "complexity": 0,
+            })
+        return {
+            "languages": [{"lang": k, "code": v} for k, v in by_lang.most_common(8)],
+            "files": len(files),
+            "code_lines": sum(f["code"] for f in files),
+            "hot_files": sorted(files, key=lambda f: -f["code"])[:10],
+            "note": "scc missing: used stdlib file/line inventory",
+        }
     files = []
     for lang in langs:
         for f in lang.get("Files", []):
@@ -761,12 +793,128 @@ def cache_dir(root, scope, target):
     return CACHE / f"{Path(root).name}-{key}"
 
 
+def scan_scope(scope, root, paths, target=None, explicit_files=False):
+    hits, note = run_smells(root, paths)
+    leads = build_leads(hits, root)
+    rules = Counter(g["rule"] for g in leads)
+    return {
+        "scope": os.path.relpath(scope, root),
+        "root": str(root),
+        "target": target,
+        "files": [os.path.relpath(p, root) for p in paths] if explicit_files else None,
+        "scanned_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "specialists": SPECIALISTS,
+        "inventory": inventory(paths, root),
+        "rules": {k: {"leads": v, "specialist": RULES[k]["specialist"], "cost": RULES[k]["cost"]}
+                  for k, v in rules.most_common()},
+        "leads": leads,
+        "lead_note": note,
+        "commands": commands(root),
+    }
+
+
+def _render_dashboard(facts_path, page="leads", rows=32, cols=110):
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import render as dash_render
+
+    p = dash_render.Page(rows, cols)
+    facts, scout, specs, props, bad = dash_render.load(str(facts_path))
+    getattr(dash_render, f"page_{page}")(p, facts, scout, specs, props, 1, "")
+    if bad:
+        p.lines.insert(2, f"⚠ unreadable: {', '.join(bad)} (rerun that verifier)")
+    return p.render()
+
+
+def run_demo():
+    """Run a zero-config demo scan on a realistic sample project and render overview + leads."""
+    with tempfile.TemporaryDirectory(prefix="code-perf-demo-") as tmp:
+        demo_root = Path(tmp) / "demo-app"
+        (demo_root / "routes").mkdir(parents=True)
+        (demo_root / "pipeline").mkdir(parents=True)
+        (demo_root / "routes" / "export.ts").write_text(
+            "export async function exportUsers(ids: string[], known: string[]) {\n"
+            "  const out = [];\n"
+            "  for (const id of ids) {\n"
+            "    const item = await fetch(`/api/users/${id}`);\n"
+            "    if (known.includes(id)) out.push(item);\n"
+            "  }\n"
+            "  return out;\n"
+            "}\n"
+        )
+        (demo_root / "pipeline" / "probe.py").write_text(
+            "import copy, re, subprocess\n"
+            "def probe_all(files, results):\n"
+            "    for f in files:\n"
+            "        subprocess.run(['ffprobe', f])\n"
+            "        pat = re.compile(r'duration=(\\d+)')\n"
+            "    return copy.deepcopy(results)\n"
+        )
+        facts = scan_scope(demo_root, demo_root, [demo_root])
+        cache = Path(tmp) / "cache"
+        cache.mkdir()
+        facts_path = cache / "facts.json"
+        facts_path.write_text(json.dumps(facts, indent=1))
+
+        leads = facts["leads"]
+        proposals = []
+        applied_dir = cache / "applied"
+        applied_dir.mkdir()
+        for idx, g in enumerate(leads[:3]):
+            rule_id = g["rule"]
+            prop = {
+                "id": g["id"],
+                "title": {
+                    "await-in-loop": "Batch user fetches with bounded Promise.all",
+                    "spawn-in-loop": "Run one ffprobe pass for all media files",
+                    "lookup-in-loop": "Index known IDs in a Set before looping",
+                }.get(rule_id, f"Optimize {rule_id.replace('-', ' ')}"),
+                "verdict": "confirmed",
+                "gain_class": "high" if idx < 2 else "med",
+                "effort": "S",
+                "gain": "~5x faster" if idx == 0 else "O(n) -> O(1)",
+            }
+            proposals.append(prop)
+            if idx == 0:
+                (applied_dir / f"{g['id']}.json").write_text(
+                    json.dumps({
+                        "id": g["id"],
+                        "status": "kept",
+                        "bench_before": "1.84 s ± 0.04 s",
+                        "bench_after": "0.31 s ± 0.01 s",
+                        "tests_before": "12 passed",
+                        "tests_after": "12 passed",
+                    })
+                )
+        (cache / "notes.json").write_text(
+            json.dumps({
+                "summary": "sequential I/O and per-item subprocesses in export & probe",
+                "proposals": proposals,
+            })
+        )
+        overview = _render_dashboard(facts_path, page="overview", rows=26, cols=110)
+        leads_page = _render_dashboard(facts_path, page="leads", rows=26, cols=110)
+        return f"{overview}\n\n{leads_page}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("scope")
+    ap.add_argument("scope", nargs="?", help="directory or file to scan")
     ap.add_argument("--target", help="what the targeted run is about, e.g. 'mix export'")
     ap.add_argument("--files", nargs="+", help="only scan these files (the traced flow of the target)")
+    ap.add_argument("--demo", action="store_true", help="run a zero-config demo scan and render the dashboard")
+    ap.add_argument("--render", nargs="?", const="leads",
+                    choices=["overview", "proposals", "show", "hotpaths", "specialists", "rejected", "leads"],
+                    help="immediately render a dashboard page (default: leads)")
+    ap.add_argument("--json", action="store_true", help="print facts JSON to stdout")
     a = ap.parse_args()
+    if a.demo:
+        print(run_demo())
+        return
+    if not a.scope:
+        print("error: scope path is required (or pass --demo)", file=sys.stderr)
+        raise SystemExit(1)
     scope = Path(a.scope).resolve()
     if not scope.exists():
         print(f"error: scope path not found: {a.scope}", file=sys.stderr)
@@ -780,31 +928,20 @@ def main():
             raise SystemExit(1)
     else:
         paths = [scope]
-    hits, note = run_smells(root, paths)
-    leads = build_leads(hits, root)
-    rules = Counter(g["rule"] for g in leads)
-    facts = {
-        "scope": os.path.relpath(scope, root),
-        "root": str(root),
-        "target": a.target,
-        "files": [os.path.relpath(p, root) for p in paths] if a.files else None,
-        "scanned_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "specialists": SPECIALISTS,
-        "inventory": inventory(paths, root),
-        "rules": {k: {"leads": v, "specialist": RULES[k]["specialist"], "cost": RULES[k]["cost"]}
-                  for k, v in rules.most_common()},
-        "leads": leads,
-        "lead_note": note,
-        "commands": commands(root),
-    }
+    facts = scan_scope(scope, root, paths, target=a.target, explicit_files=bool(a.files))
     out = cache_dir(root, scope, a.target)
     out.mkdir(parents=True, exist_ok=True)
     for old in ["scout.json", *[p.name for p in out.glob("notes*.json")]]:  # a new scan starts a new review
         (out / old).unlink(missing_ok=True)
     shutil.rmtree(out / "verified", ignore_errors=True)
     (out / "facts.json").write_text(json.dumps(facts, indent=1))
-    (out / "leads.txt").write_text(leads_text(leads, note))
-    print(out / "facts.json")
+    (out / "leads.txt").write_text(leads_text(facts["leads"], facts["lead_note"]))
+    if a.json:
+        print(json.dumps(facts, indent=1))
+    elif a.render:
+        print(_render_dashboard(out / "facts.json", page=a.render))
+    else:
+        print(out / "facts.json")
 
 
 if __name__ == "__main__":
