@@ -16,6 +16,7 @@ Prints the path of the written facts.json.
 """
 import argparse
 import ast
+import bisect
 import datetime as dt
 import fnmatch
 import hashlib
@@ -581,6 +582,25 @@ FN_PATTERNS = [
 ]
 
 
+def _build_fn_index(lines):
+    """Build sorted (fn_lines, fn_names) index for O(log F) enclosing_function lookup."""
+    fn_lines = []
+    fn_names = []
+    for idx, line in enumerate(lines, start=1):
+        for pat in FN_PATTERNS:
+            m = pat.match(line)
+            if m:
+                fn_lines.append(idx)
+                fn_names.append(m.group(1))
+                break
+    return fn_lines, fn_names
+
+
+def _enclosing_from_index(fn_lines, fn_names, line_no):
+    pos = bisect.bisect_right(fn_lines, line_no) - 1
+    return fn_names[pos] if pos >= 0 else "(top level)"
+
+
 def enclosing_function(lines, line_no):
     """Name of the nearest function header above line_no (1-based). A heuristic, not a parser."""
     for i in range(line_no - 1, -1, -1):
@@ -603,6 +623,7 @@ def heat(path):
 def build_leads(hits, root):
     """Group hits per (rule, file, function), rank them, number them L1..Ln, excerpt the top ones."""
     texts = {}
+    fn_indices = {}
 
     def lines_of(f):
         if f not in texts:
@@ -612,9 +633,15 @@ def build_leads(hits, root):
                 texts[f] = []
         return texts[f]
 
+    def fn_index_of(f):
+        if f not in fn_indices:
+            fn_indices[f] = _build_fn_index(lines_of(f))
+        return fn_indices[f]
+
     groups = {}
     for h in hits:
-        fn = enclosing_function(lines_of(h["file"]), h["line"])
+        fn_lines, fn_names = fn_index_of(h["file"])
+        fn = _enclosing_from_index(fn_lines, fn_names, h["line"])
         g = groups.setdefault((h["rule"], h["file"], fn), {"rule": h["rule"], "file": h["file"], "fn": fn,
                                                           "lines": [], "code": h["code"]})
         g["lines"].append(h["line"])
