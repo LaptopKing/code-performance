@@ -384,6 +384,74 @@ class FallbackSmellTest(unittest.TestCase):
             proc3 = subprocess.run([sys.executable, scan_py, str(repo), "--json"], capture_output=True, text=True)
             self.assertEqual(proc3.returncode, 0, proc3.stderr)
 
+    def test_build_sarif_and_cli_sarif_flag(self):
+        import json
+        import subprocess
+        import sys
+
+        facts = {
+            "leads": [
+                {
+                    "id": "L1",
+                    "rule": "await-in-loop",
+                    "file": "routes/a.ts",
+                    "fn": "load",
+                    "lines": [3, 4],
+                    "heat": "hot",
+                    "specialist": "io",
+                    "score": 9.4,
+                },
+                {
+                    "id": "L2",
+                    "rule": "deep-copy",
+                    "file": "scripts/b.py",
+                    "fn": "once",
+                    "lines": [3],
+                    "heat": "cold",
+                    "specialist": "mem",
+                    "score": 2.2,
+                },
+            ]
+        }
+        sarif = scan.build_sarif(facts)
+        self.assertEqual(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json")
+        self.assertEqual(sarif["version"], "2.1.0")
+        run = sarif["runs"][0]
+        self.assertEqual(run["tool"]["driver"]["name"], "code-performance")
+        self.assertEqual([r["id"] for r in run["tool"]["driver"]["rules"]], ["await-in-loop", "deep-copy"])
+        res0, res1 = run["results"]
+        self.assertEqual((res0["ruleId"], res0["level"]), ("await-in-loop", "error"))
+        self.assertEqual(res0["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "routes/a.ts")
+        self.assertEqual(res0["locations"][0]["physicalLocation"]["region"]["startLine"], 3)
+        self.assertEqual(len(res0["relatedLocations"]), 1)
+        self.assertEqual(res0["relatedLocations"][0]["physicalLocation"]["region"]["startLine"], 4)
+        self.assertEqual(res0["properties"]["leadId"], "L1")
+        self.assertEqual((res1["ruleId"], res1["level"]), ("deep-copy", "note"))
+        self.assertNotIn("relatedLocations", res1)
+
+        empty_sarif = scan.build_sarif({"leads": []})
+        self.assertEqual(empty_sarif["runs"][0]["tool"]["driver"]["rules"], [])
+        self.assertEqual(empty_sarif["runs"][0]["results"], [])
+
+        with tempfile.TemporaryDirectory(prefix="perf-sarif-") as tmp:
+            root = Path(tmp)
+            (root / "routes").mkdir()
+            (root / "routes" / "export.ts").write_text(
+                "export async function run(ids: string[]) {\n"
+                "  for (const id of ids) { await fetch(id); }\n"
+                "}\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent / "scan.py"), str(root), "--sarif"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["version"], "2.1.0")
+            results = out["runs"][0]["results"]
+            self.assertTrue(any(r["ruleId"] == "await-in-loop" for r in results))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -685,6 +685,96 @@ def leads_text(leads, note):
     return "\n".join(out) + "\n"
 
 
+def build_sarif(facts):
+    """Map facts['leads'] to a SARIF v2.1.0 document for GitHub Actions / IDE annotations."""
+    leads = facts.get("leads", [])
+    rules = []
+    seen_rules = set()
+    results = []
+    for g in leads:
+        rule_id = g["rule"]
+        r = RULES[rule_id]
+        if rule_id not in seen_rules:
+            seen_rules.add(rule_id)
+            rules.append({
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": r["cost"]},
+                "fullDescription": {
+                    "text": f"{r['cost']}. Faster route: {r['route']}. Check: {r['check']}."
+                },
+                "defaultConfiguration": {"level": "warning" if r["weight"] >= 2 else "note"},
+                "properties": {
+                    "specialist": r["specialist"],
+                    "weight": r["weight"],
+                    "tags": ["performance", r["specialist"]],
+                },
+            })
+        heat_val = g.get("heat", "warm")
+        if heat_val == "hot" and r["weight"] >= 3:
+            level = "error"
+        elif heat_val == "cold" or r["weight"] <= 1:
+            level = "note"
+        else:
+            level = "warning"
+        uri = g["file"].replace("\\", "/")
+        lines = g["lines"]
+        result = {
+            "ruleId": rule_id,
+            "level": level,
+            "message": {
+                "text": (
+                    f"{g['id']} [{g['specialist']}, {heat_val}] in {g['fn']}(): "
+                    f"{r['cost']}. Route: {r['route']} (check: {r['check']})"
+                )
+            },
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
+                        "region": {"startLine": lines[0]},
+                    }
+                }
+            ],
+            "properties": {
+                "leadId": g["id"],
+                "function": g["fn"],
+                "heat": heat_val,
+                "specialist": g["specialist"],
+                "score": g["score"],
+                "lines": lines,
+            },
+        }
+        if len(lines) > 1:
+            result["relatedLocations"] = [
+                {
+                    "id": idx,
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
+                        "region": {"startLine": ln},
+                    },
+                    "message": {"text": f"Additional {rule_id} occurrence in {g['fn']}()"},
+                }
+                for idx, ln in enumerate(lines[1:], start=1)
+            ]
+        results.append(result)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "code-performance",
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
 def run_scc(paths):
     if not shutil.which("scc"):
         return None
@@ -915,6 +1005,7 @@ def main():
                     choices=["overview", "proposals", "show", "hotpaths", "specialists", "rejected", "leads"],
                     help="immediately render a dashboard page (default: leads)")
     ap.add_argument("--json", action="store_true", help="print facts JSON to stdout")
+    ap.add_argument("--sarif", action="store_true", help="print SARIF v2.1.0 JSON to stdout")
     a = ap.parse_args()
     if a.demo:
         print(run_demo())
@@ -943,7 +1034,9 @@ def main():
     shutil.rmtree(out / "verified", ignore_errors=True)
     (out / "facts.json").write_text(json.dumps(facts, indent=1))
     (out / "leads.txt").write_text(leads_text(facts["leads"], facts["lead_note"]))
-    if a.json:
+    if a.sarif:
+        print(json.dumps(build_sarif(facts), indent=2))
+    elif a.json:
         print(json.dumps(facts, indent=1))
     elif a.render:
         print(_render_dashboard(out / "facts.json", page=a.render))
