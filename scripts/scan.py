@@ -373,7 +373,10 @@ def _iter_fallback_files(paths):
             for fn in filenames:
                 if any(fnmatch.fnmatch(fn, g) for g in _FALLBACK_SKIP_FILES):
                     continue
-                yield Path(dirpath) / fn
+                fpath = Path(dirpath) / fn
+                if fpath.is_symlink():
+                    continue
+                yield fpath
 
 
 def _py_call_name(node):
@@ -753,8 +756,11 @@ def commands(root):
     pkg = Path(root) / "package.json"
     if pkg.exists():
         try:
-            scripts = json.loads(pkg.read_text()).get("scripts", {})
-        except json.JSONDecodeError:
+            data = json.loads(pkg.read_text(errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+        if not isinstance(scripts, dict):
             scripts = {}
         runner = "bun" if (Path(root) / "bun.lockb").exists() or (Path(root) / "bun.lock").exists() else "npm"
         if "test" in scripts:
@@ -783,8 +789,9 @@ def commands(root):
 
 
 def repo_root(scope):
-    r = subprocess.run(["git", "-C", str(scope), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    return Path(r.stdout.strip()) if r.returncode == 0 else Path(scope)
+    base = Path(scope).parent if Path(scope).is_file() else Path(scope)
+    r = subprocess.run(["git", "-C", str(base), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 else base
 
 
 def cache_dir(root, scope, target):

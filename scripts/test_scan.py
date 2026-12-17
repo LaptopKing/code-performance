@@ -350,6 +350,40 @@ class FallbackSmellTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("Traceback (most recent call last)", proc.stderr)
 
+    def test_single_file_scope_malformed_pkg_and_symlink_safety(self):
+        import json, subprocess, sys, tempfile
+
+        scan_py = str(Path(__file__).with_name("scan.py"))
+        with tempfile.TemporaryDirectory(prefix="perf-edge-") as tmp:
+            base = Path(tmp)
+            single = base / "single.py"
+            single.write_text(
+                "import subprocess\ndef run(xs):\n    for x in xs:\n        subprocess.run(['echo', x])\n"
+            )
+            proc1 = subprocess.run([sys.executable, scan_py, str(single), "--json"], capture_output=True, text=True)
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+            d1 = json.loads(proc1.stdout)
+            self.assertEqual(d1["root"], str(base.resolve()))
+            self.assertTrue(any(g["file"] == "single.py" and g.get("excerpt") for g in d1["leads"]))
+
+            outside = base / "outside_secret.py"
+            outside.write_text(
+                "import subprocess\ndef leak(xs):\n    for x in xs:\n        subprocess.run(['echo', x])\n"
+            )
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "package.json").write_text("[]\n")
+            (repo / "leak.py").symlink_to(outside)
+            proc2 = subprocess.run([sys.executable, scan_py, str(repo), "--json"], capture_output=True, text=True)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            d2 = json.loads(proc2.stdout)
+            self.assertFalse(any(g["file"] == "leak.py" for g in d2["leads"]))
+            self.assertFalse(any(f["file"] == "leak.py" for f in d2["inventory"]["hot_files"]))
+
+            (repo / "package.json").write_text('{"scripts": null}\n')
+            proc3 = subprocess.run([sys.executable, scan_py, str(repo), "--json"], capture_output=True, text=True)
+            self.assertEqual(proc3.returncode, 0, proc3.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
