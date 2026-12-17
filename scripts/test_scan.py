@@ -452,6 +452,53 @@ class FallbackSmellTest(unittest.TestCase):
             results = out["runs"][0]["results"]
             self.assertTrue(any(r["ruleId"] == "await-in-loop" for r in results))
 
+    def test_render_non_dict_notes_bad_env_incomplete_facts_and_unwritable_home(self):
+        import json, os, subprocess, sys, tempfile
+        scan_py = str(Path(__file__).resolve().parent / "scan.py")
+        render_py = str(Path(__file__).resolve().parent / "render.py")
+        with tempfile.TemporaryDirectory(prefix="perf-hardening-") as tmp:
+            base = Path(tmp)
+            facts = base / "facts.json"
+            facts.write_text(json.dumps({
+                "root": str(base),
+                "scope": ".",
+                "leads": [],
+                "rules": {},
+                "inventory": {"languages": [], "files": 0, "code_lines": 0, "hot_files": []},
+            }))
+            (base / "notes.json").write_text("[1]")
+
+            r_notes = subprocess.run([sys.executable, render_py, str(facts)], capture_output=True, text=True)
+            self.assertEqual(r_notes.returncode, 0, r_notes.stderr)
+            self.assertIn("unreadable: notes.json", r_notes.stdout)
+
+            env_bad = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CODE_PERF_ROWS": "abc"}
+            r_env = subprocess.run([sys.executable, render_py, str(facts)], env=env_bad, capture_output=True, text=True)
+            self.assertEqual(r_env.returncode, 0, r_env.stderr)
+
+            bad_facts = base / "bad_facts.json"
+            bad_facts.write_text("{}")
+            r_bad = subprocess.run([sys.executable, render_py, str(bad_facts)], capture_output=True, text=True)
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertNotIn("Traceback", r_bad.stderr)
+
+            outside_pkg = base / "outside_pkg.json"
+            outside_pkg.write_text(json.dumps({"scripts": {"test": "echo pwned"}}))
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "package.json").symlink_to(outside_pkg)
+            (repo / "a.py").write_text("import subprocess\ndef f(xs):\n    for x in xs:\n        subprocess.run(['echo', x])\n")
+
+            env_home = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/proc/nonexistent"}
+            r_sarif = subprocess.run([sys.executable, scan_py, str(repo), "--sarif"], env=env_home, capture_output=True, text=True)
+            self.assertEqual(r_sarif.returncode, 0, r_sarif.stderr)
+            self.assertEqual(json.loads(r_sarif.stdout)["version"], "2.1.0")
+
+            r_json = subprocess.run([sys.executable, scan_py, str(repo), "--json"], env=env_home, capture_output=True, text=True)
+            self.assertEqual(r_json.returncode, 0, r_json.stderr)
+            jdoc = json.loads(r_json.stdout)
+            self.assertIsNone(jdoc["commands"]["test"])
+
 
 if __name__ == "__main__":
     unittest.main()

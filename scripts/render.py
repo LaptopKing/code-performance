@@ -11,6 +11,7 @@ import argparse
 import sys
 import json
 import os
+import re
 import subprocess
 import unicodedata
 from pathlib import Path
@@ -31,21 +32,40 @@ LEAD_WORD = {"proposed": "route", "dismissed": "harmless", "open": "not checked"
 def term_size():
     """The Bash tool has no tty, so find the tty of the parent claude process."""
     if os.environ.get("CODE_PERF_ROWS"):
-        return int(os.environ["CODE_PERF_ROWS"]), int(os.environ.get("CODE_PERF_COLS", "100"))
+        try:
+            return int(os.environ["CODE_PERF_ROWS"]), int(os.environ.get("CODE_PERF_COLS", "100"))
+        except ValueError:
+            pass
     pid = os.getpid()
     for _ in range(8):
         try:
-            out = subprocess.run(["ps", "-o", "tty=,ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-        except OSError:
+            out = subprocess.run(
+                ["ps", "-o", "tty=,ppid=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout.split()
+        except (OSError, subprocess.SubprocessError):
             break
         if len(out) < 2:
             break
         tty, ppid = out[0], out[1]
-        if tty not in ("?", ""):
-            size = subprocess.run(["stty", "-F", f"/dev/{tty}", "size"], capture_output=True, text=True).stdout.split()
-            if len(size) == 2:
-                return int(size[0]), int(size[1])
-        pid = int(ppid)
+        if tty not in ("?", "") and re.fullmatch(r"[A-Za-z0-9_/-]+", tty) and ".." not in tty:
+            try:
+                size = subprocess.run(
+                    ["stty", "-F", f"/dev/{tty}", "size"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                ).stdout.split()
+                if len(size) == 2:
+                    return int(size[0]), int(size[1])
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        try:
+            pid = int(ppid)
+        except ValueError:
+            break
     return 24, 80
 
 
@@ -125,18 +145,22 @@ def load(facts_path):
     except (OSError, json.JSONDecodeError) as exc:
         print(f"error: failed to read facts file {facts_path}: {exc}", file=sys.stderr)
         raise SystemExit(1)
-    if not isinstance(facts, dict):
-        print(f"error: invalid facts file {facts_path}: expected JSON object", file=sys.stderr)
+    if not isinstance(facts, dict) or not isinstance(facts.get("leads"), list) or not isinstance(facts.get("rules"), dict):
+        print(f"error: invalid facts file {facts_path}: expected JSON object with leads and rules", file=sys.stderr)
         raise SystemExit(1)
     d = p.parent
     bad = []
 
     def read(p):
         try:
-            return json.loads(p.read_text())
+            data = json.loads(p.read_text())
         except (OSError, json.JSONDecodeError):
             bad.append(p.name)
             return None
+        if not isinstance(data, dict):
+            bad.append(p.name)
+            return None
+        return data
 
     # notes*.json = the judgement pass (main session or up to 3 subagents); scout.json = deep mode.
     review = {"summary": [], "hot_paths": [], "skipped": [], "dismiss": {}}
@@ -194,10 +218,12 @@ def score(x):
 
 
 def head(p, facts, title):
-    inv = facts["inventory"]
+    inv = facts.get("inventory") if isinstance(facts.get("inventory"), dict) else {}
     mode = f"only: {facts['target']}" if facts.get("target") else "whole scope"
-    name = Path(facts["root"]).name + ("" if facts["scope"] == "." else f"/{facts['scope']}")
-    p.add(f"{title} · {name} · {inv.get('files', '?')} files · {mode} · {facts['scanned_at'][:16].replace('T', ' ')}")
+    scope = facts.get("scope", ".")
+    name = Path(facts.get("root", ".")).name + ("" if scope == "." else f"/{scope}")
+    scanned_at = str(facts.get("scanned_at", ""))[:16].replace("T", " ")
+    p.add(f"{title} · {name} · {inv.get('files', '?')} files · {mode} · {scanned_at}")
     p.rule()
 
 

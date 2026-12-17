@@ -550,7 +550,10 @@ def run_smells(root, paths):
         cmd = ["sg", "scan", "-c", str(cfg), "--inline-rules", rule_yaml(), "--json=stream"]
         for g in SKIP_GLOBS:
             cmd += ["--globs", g]
-        proc = subprocess.run(cmd + [str(p) for p in paths], capture_output=True, text=True, cwd=root)
+        try:
+            proc = subprocess.run(cmd + [str(p) for p in paths], capture_output=True, text=True, cwd=root, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], f"ast-grep failed: {exc}"
     if proc.returncode not in (0, 1) and not proc.stdout:
         return [], f"ast-grep failed: {proc.stderr.strip()[:120]}"
     hits, seen = [], set()
@@ -778,8 +781,15 @@ def build_sarif(facts):
 def run_scc(paths):
     if not shutil.which("scc"):
         return None
-    out = subprocess.run(["scc", "--by-file", "--format", "json", "--no-cocomo", *map(str, paths)],
-                         capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(
+            ["scc", "--by-file", "--format", "json", "--no-cocomo", *map(str, paths)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
     try:
         return json.loads(out)
     except json.JSONDecodeError:
@@ -844,7 +854,12 @@ def commands(root):
     """How to run tests and benchmarks here, so `apply` can prove a change."""
     out = {"test": None, "bench": []}
     pkg = Path(root) / "package.json"
-    if pkg.exists():
+    pkg_safe = False
+    try:
+        pkg_safe = not pkg.is_symlink() and pkg.is_file() and pkg.resolve().is_relative_to(Path(root).resolve())
+    except OSError:
+        pkg_safe = False
+    if pkg_safe:
         try:
             data = json.loads(pkg.read_text(errors="replace"))
         except (OSError, json.JSONDecodeError):
@@ -1028,12 +1043,17 @@ def main():
         paths = [scope]
     facts = scan_scope(scope, root, paths, target=a.target, explicit_files=bool(a.files))
     out = cache_dir(root, scope, a.target)
-    out.mkdir(parents=True, exist_ok=True)
-    for old in ["scout.json", *[p.name for p in out.glob("notes*.json")]]:  # a new scan starts a new review
-        (out / old).unlink(missing_ok=True)
-    shutil.rmtree(out / "verified", ignore_errors=True)
-    (out / "facts.json").write_text(json.dumps(facts, indent=1))
-    (out / "leads.txt").write_text(leads_text(facts["leads"], facts["lead_note"]))
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        for old in ["scout.json", *[p.name for p in out.glob("notes*.json")]]:  # a new scan starts a new review
+            (out / old).unlink(missing_ok=True)
+        shutil.rmtree(out / "verified", ignore_errors=True)
+        (out / "facts.json").write_text(json.dumps(facts, indent=1))
+        (out / "leads.txt").write_text(leads_text(facts["leads"], facts["lead_note"]))
+    except OSError as exc:
+        if not (a.sarif or a.json):
+            print(f"error: unable to write cache directory {out}: {exc}", file=sys.stderr)
+            raise SystemExit(1)
     if a.sarif:
         print(json.dumps(build_sarif(facts), indent=2))
     elif a.json:
